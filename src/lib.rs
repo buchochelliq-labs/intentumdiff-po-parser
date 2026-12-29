@@ -76,7 +76,7 @@ fn parse_po(source: &str) -> String {
         let line = index as u32;
         total_lines = line;
         last_col = raw.len() as u32; // UTF-8 byte columns, not Unicode scalar counts.
-        let trimmed = raw.trim();
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             flush_entry(&mut current, &mut entries);
             last_field_index = None;
@@ -103,7 +103,13 @@ fn parse_po(source: &str) -> String {
             current.obsolete = obsolete;
         }
 
-        let comments = parse_comments(statement, line, statement_col);
+        // `#~| msgid "a"`: what an obsolete message was before.
+        let comments = if obsolete && statement.starts_with('|') {
+            let end = statement_col + statement.len() as u32;
+            vec![child_draft("translator_comment", statement.to_string(), line, statement_col, end)]
+        } else {
+            parse_comments(statement, line, statement_col)
+        };
         if !comments.is_empty() {
             current.children.extend(comments);
             last_field_index = None;
@@ -114,7 +120,17 @@ fn parse_po(source: &str) -> String {
             last_field_index = current.children.len().checked_sub(1);
             continue;
         }
-        if statement.starts_with('"') {
+        // A comment with nothing in it.
+        if statement.is_empty() || statement.starts_with('#') {
+            continue;
+        }
+        if !statement.starts_with('"') {
+            // Not a message, a comment or a string: gettext does not read this file either. An edit
+            // of a line that is passed over would be lost.
+            return serde_json::json!({ "error": format!("Invalid PO on line {}: unexpected statement", index + 1) })
+                .to_string();
+        }
+        {
             if let Some(field_index) = last_field_index {
                 let continuation = unquote(statement);
                 let child = &mut current.children[field_index];
@@ -282,13 +298,18 @@ fn parse_comments(statement: &str, line: u32, statement_col: u32) -> Vec<ChildDr
 
 fn parse_message_field(statement: &str, line: u32, statement_col: u32) -> Option<ChildDraft> {
     for (prefix, node_type) in [
+        ("domain", "domain"),
         ("msgctxt", "msgctxt"),
         ("msgid_plural", "msgid_plural"),
         ("msgid", "msgid"),
         ("msgstr[", "msgstr_plural"),
         ("msgstr", "msgstr"),
     ] {
-        if statement.starts_with(prefix) {
+        if let Some(rest) = statement.strip_prefix(prefix) {
+            // `msgidx "a"` is not a `msgid`.
+            if !prefix.ends_with('[') && !rest.is_empty() && !rest.starts_with(|c: char| c == '"' || c.is_whitespace()) {
+                continue;
+            }
             let (start, end) = if let Some(open) = statement.find('"') {
                 // The content, not its decoded label, is the original-source
                 // region. In particular, the closing quote is the half-open
@@ -299,7 +320,12 @@ fn parse_message_field(statement: &str, line: u32, statement_col: u32) -> Option
                 (0, statement.len())
             };
             let col = statement_col + start as u32;
-            return Some(child_draft(node_type, unquote(statement), line, col, statement_col + end as u32));
+            let mut label = unquote(statement);
+            // Which plural form it is counts: `msgstr[0]` is for one, `msgstr[1]` for many.
+            if let Some((form, _)) = rest.split_once(']').filter(|_| node_type == "msgstr_plural") {
+                label = format!("[{}] {label}", form.trim());
+            }
+            return Some(child_draft(node_type, label, line, col, statement_col + end as u32));
         }
     }
     None
@@ -531,6 +557,33 @@ msgstr[1] "Save %s files"
         assert!(flags.contains(&"python-format".to_string()));
         assert!(references.contains(&"src/ui.py:10".to_string()));
         assert!(references.contains(&"templates/base.html:2".to_string()));
+    }
+
+    #[test]
+    fn the_number_of_a_plural_form_is_part_of_it() {
+        let hash = |source: &str| {
+            serde_json::from_str::<serde_json::Value>(&parse_po(source)).unwrap()["structural_hash"].clone()
+        };
+        let source = "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"x\"\nmsgstr[1] \"y\"\n";
+        assert!(parse_po(source).contains(r#""label":"[1] y""#), "{}", parse_po(source));
+        let swapped = source.replace("[0]", "[2]").replace("[1]", "[0]").replace("[2]", "[1]");
+        assert_ne!(hash(source), hash(&swapped));
+    }
+
+    /// A line that is no statement was passed over, so an edit that broke it was no change.
+    #[test]
+    fn a_line_that_is_no_statement_is_an_error() {
+        for source in ["msgidx \"a\"\nmsgstr \"b\"\n", "msgid \"a\"\nmsgstr \"b\"\nc\n", "msgid \"a\"\nmsgtsr \"b\"\n"] {
+            assert!(parse_po(source).contains(r#""error":"Invalid PO on line"#), "{source}");
+        }
+        for source in [
+            "#\n#,\n#:\n#~\n# a\nmsgid\"a\"\nmsgstr \"b\"\n\"c\"\n",
+            "\u{feff}msgid \"\"\nmsgstr \"\"\n",
+            "domain \"d\"\n#| msgid \"c\"\nmsgid \"a\"\nmsgstr \"b\"\n#~ msgid \"e\"\n#~ msgstr \"f\"\n",
+            "#, fuzzy\n#~| msgid \"\"\n#~| \"c\"\n#~ msgid \"\"\n#~ \"a\"\n#~ msgstr \"b\"\n",
+        ] {
+            intentumdiff_plugin_sdk::testing::assert_no_error(&parse_po(source), source);
+        }
     }
 
     #[test]
