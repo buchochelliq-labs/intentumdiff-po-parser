@@ -103,7 +103,13 @@ fn parse_po(source: &str) -> String {
             current.obsolete = obsolete;
         }
 
-        let comments = parse_comments(statement, line, statement_col);
+        // `#~| msgid "a"`: what an obsolete message was before.
+        let comments = if obsolete && statement.starts_with('|') {
+            let end = statement_col + statement.len() as u32;
+            vec![child_draft("translator_comment", statement.to_string(), line, statement_col, end)]
+        } else {
+            parse_comments(statement, line, statement_col)
+        };
         if !comments.is_empty() {
             current.children.extend(comments);
             last_field_index = None;
@@ -574,6 +580,7 @@ msgstr[1] "Save %s files"
             "#\n#,\n#:\n#~\n# a\nmsgid\"a\"\nmsgstr \"b\"\n\"c\"\n",
             "\u{feff}msgid \"\"\nmsgstr \"\"\n",
             "domain \"d\"\n#| msgid \"c\"\nmsgid \"a\"\nmsgstr \"b\"\n#~ msgid \"e\"\n#~ msgstr \"f\"\n",
+            "#, fuzzy\n#~| msgid \"\"\n#~| \"c\"\n#~ msgid \"\"\n#~ \"a\"\n#~ msgstr \"b\"\n",
         ] {
             intentumdiff_plugin_sdk::testing::assert_no_error(&parse_po(source), source);
         }
